@@ -30,6 +30,9 @@ import {
 } from '@/utils/commands';
 import { distanceGuides, formatLength, formatSize, isDrag, rulerRect } from '@/utils/measure';
 import { nextUnit, unitFrom, type LengthUnit, type UnitContext } from '@/utils/units';
+import {
+  SAMPLE_SIZE_KEY, averagePixels, imagePixel, rgbToHex, sampleLabel, sampleSizeFrom, type SampleSize,
+} from '@/utils/sampling';
 import { boxRegions, flexGaps, gridOverlay, parseTrackList } from '@/utils/overlay-geometry';
 import {
   FRAME_PROTOCOL, parseFrameMessage,
@@ -433,6 +436,7 @@ export default defineContentScript({
 
     function detachUi() {
       if (!ui) return;
+      cancelAveragePick?.('esc');
       closePalette(false);
       ui.host.remove();
       ui.overlay.style.display = 'none';
@@ -1022,6 +1026,13 @@ export default defineContentScript({
     }
 
     function onKeyDown(e: KeyboardEvent) {
+      if (cancelAveragePick) {
+        // The averaging eyedropper owns the keyboard: Esc cancels the pick, not the tool.
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.key === 'Escape') cancelAveragePick('esc');
+        return;
+      }
       if (paletteOpen) {
         // Keys typed in the palette's own field are handled there. If something took the focus
         // away, Esc still closes the palette rather than the tool.
@@ -1573,20 +1584,18 @@ export default defineContentScript({
       });
     }
 
-    /** Sample one pixel with the native eyedropper and remember it; null when unavailable or cancelled. */
+    /** Sample a colour (per the Settings sample size) and remember it; null when unavailable or cancelled. */
     async function sampleColor(): Promise<{ hex: string; recent: string[] } | null> {
-      const EyeDropperCtor = (window as Window & { EyeDropper?: new () => { open(): Promise<{ sRGBHex: string }> } }).EyeDropper;
-      if (typeof EyeDropperCtor !== 'function') return null;
       if (ui) {
         // Keep our own panel out of the sample.
         ui.overlay.style.display = 'none';
         ui.panel.style.display = 'none';
       }
       try {
-        const { sRGBHex } = await new EyeDropperCtor().open();
-        return { hex: sRGBHex, recent: await rememberColor(sRGBHex) };
+        const hex = await chooseColor();
+        return hex ? { hex, recent: await rememberColor(hex) } : null;
       } catch {
-        return null; // cancelled with Esc
+        return null; // unavailable here
       } finally {
         draw();
       }
@@ -1603,13 +1612,46 @@ export default defineContentScript({
       }
     }
 
-    /** The native EyeDropper samples any pixel on screen (images, gradients, canvas) with no permission. */
-    async function pickPixel() {
-      const EyeDropperCtor = (window as Window & { EyeDropper?: new () => { open(): Promise<{ sRGBHex: string }> } }).EyeDropper;
-      if (typeof EyeDropperCtor !== 'function') {
-        flashHint(window.isSecureContext ? 'This browser has no eyedropper' : 'The eyedropper needs an https page');
-        return;
+    /** The Settings sample size; 1 px when unset or unreadable. */
+    async function storedSampleSize(): Promise<SampleSize> {
+      try {
+        return sampleSizeFrom((await browser.storage.local.get(SAMPLE_SIZE_KEY))[SAMPLE_SIZE_KEY]);
+      } catch {
+        return 1;
       }
+    }
+
+    /** Why a colour cannot be picked here; its message is shown to the user. */
+    class PickUnavailable extends Error {}
+
+    type NativeEyeDropper = new () => { open(): Promise<{ sRGBHex: string }> };
+
+    /**
+     * Pick one colour the way Settings says: 1 px with the native EyeDropper (any pixel on screen,
+     * images, gradients and canvas included, no permission), or an average of 3×3 or 5×5 pixels
+     * from a capture of this tab. Null when cancelled; throws PickUnavailable when it cannot run.
+     */
+    async function chooseColor(): Promise<string | null> {
+      const size = await storedSampleSize();
+      if (size > 1) {
+        const picked = await pickAveraged(size);
+        if ('hex' in picked) return picked.hex;
+        if (picked.cancelled === 'moved') flashHint('Eyedropper cancelled: the page moved', 2500);
+        return null;
+      }
+      const EyeDropperCtor = (window as Window & { EyeDropper?: NativeEyeDropper }).EyeDropper;
+      if (typeof EyeDropperCtor !== 'function') {
+        throw new PickUnavailable(window.isSecureContext ? 'This browser has no eyedropper' : 'The eyedropper needs an https page');
+      }
+      try {
+        return (await new EyeDropperCtor().open()).sRGBHex;
+      } catch (err) {
+        if ((err as DOMException)?.name === 'AbortError') return null; // cancelled with Esc
+        throw err;
+      }
+    }
+
+    async function pickPixel() {
       setPinned(true);
       if (ui) {
         // Keep our own outline and panel out of the sample.
@@ -1617,14 +1659,111 @@ export default defineContentScript({
         ui.panel.style.display = 'none';
       }
       try {
-        const { sRGBHex } = await new EyeDropperCtor().open();
-        const recent = await rememberColor(sRGBHex);
-        showStatic(pickedColorModel(sRGBHex, recent));
-        flashHint(`Picked ${sRGBHex} · click a value to copy`);
+        const hex = await chooseColor();
+        if (!hex) {
+          setPinned(false);
+          return;
+        }
+        const recent = await rememberColor(hex);
+        showStatic(pickedColorModel(hex, recent));
+        flashHint(`Picked ${hex} · click a value to copy`);
       } catch (err) {
         setPinned(false);
-        if ((err as DOMException)?.name !== 'AbortError') flashHint(`Eyedropper unavailable: ${(err as Error).message}`);
+        flashHint(err instanceof PickUnavailable ? err.message : `Eyedropper unavailable: ${(err as Error).message}`);
       }
+    }
+
+    // ── Averaging eyedropper: 3×3 or 5×5 pixels, read from a capture of the visible tab ──
+
+    type AveragePick = { hex: string } | { cancelled: 'esc' | 'moved' };
+
+    /** Cancels the averaging picker in progress, if any; set only while it runs. */
+    let cancelAveragePick: ((why: 'esc' | 'moved') => void) | null = null;
+
+    /**
+     * Capture the visible tab (our own UI hidden), then let the user point at a pixel on a
+     * crosshair layer. A live swatch and hex follow the pointer, a click picks, Esc or any scroll
+     * or resize cancels (the capture would no longer line up with the page). Works on the visible
+     * page only: the native picker, at 1 px, is the one that reaches outside the window.
+     */
+    async function pickAveraged(size: SampleSize): Promise<AveragePick> {
+      if (!ui) throw new PickUnavailable('The inspector is not showing');
+      if (cancelAveragePick) cancelAveragePick('esc');
+      const { host, root } = ui;
+      let pixels: ImageData;
+      host.style.setProperty('visibility', 'hidden', 'important');
+      try {
+        const bitmap = await captureViewport();
+        try {
+          const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+          const context = canvas.getContext('2d', { willReadFrequently: true });
+          if (!context) throw new Error('no canvas');
+          context.drawImage(bitmap, 0, 0);
+          pixels = context.getImageData(0, 0, bitmap.width, bitmap.height);
+        } finally {
+          bitmap.close();
+        }
+      } catch (err) {
+        throw new PickUnavailable(`Could not capture the page: ${(err as Error).message}`);
+      } finally {
+        host.style.removeProperty('visibility');
+      }
+      if (!host.isConnected) return { cancelled: 'esc' }; // the tool was closed during the capture
+
+      const layer = document.createElement('div');
+      layer.className = 'pick-layer';
+      const loupe = document.createElement('div');
+      loupe.className = 'pick-loupe';
+      const swatch = document.createElement('span');
+      swatch.className = 'pick-swatch';
+      const label = document.createElement('span');
+      loupe.append(swatch, label);
+      loupe.hidden = true;
+      root.append(layer, loupe);
+
+      const hexAt = (clientX: number, clientY: number): string | null => {
+        const x = imagePixel(clientX, window.innerWidth, pixels.width);
+        const y = imagePixel(clientY, window.innerHeight, pixels.height);
+        if (x === null || y === null) return null;
+        const rgb = averagePixels(pixels.data, pixels.width, pixels.height, x, y, size);
+        return rgb ? rgbToHex(rgb) : null;
+      };
+
+      return new Promise<AveragePick>(resolve => {
+        const finish = (result: AveragePick) => {
+          cancelAveragePick = null;
+          window.removeEventListener('scroll', onMoved, true);
+          window.removeEventListener('resize', onMoved);
+          layer.remove();
+          loupe.remove();
+          resolve(result);
+        };
+        const onMoved = () => finish({ cancelled: 'moved' });
+        cancelAveragePick = why => finish({ cancelled: why });
+        window.addEventListener('scroll', onMoved, { capture: true, passive: true });
+        window.addEventListener('resize', onMoved, { passive: true });
+
+        layer.addEventListener('mousemove', e => {
+          const hex = hexAt(e.clientX, e.clientY);
+          if (!hex) return;
+          swatch.style.setProperty('background', hex); // CSSOM: a page CSP can block style attributes
+          label.textContent = `${hex} · ${sampleLabel(size)}`;
+          loupe.hidden = false;
+          const width = loupe.offsetWidth || 160;
+          const left = e.clientX + 18 + width > window.innerWidth ? e.clientX - 18 - width : e.clientX + 18;
+          const top = e.clientY + 18 + 28 > window.innerHeight ? e.clientY - 18 - 28 : e.clientY + 18;
+          loupe.style.setProperty('left', `${Math.max(0, left)}px`);
+          loupe.style.setProperty('top', `${Math.max(0, top)}px`);
+        });
+        layer.addEventListener('mousedown', e => e.preventDefault());
+        layer.addEventListener('wheel', e => e.preventDefault(), { passive: false });
+        layer.addEventListener('click', e => {
+          e.preventDefault();
+          e.stopPropagation();
+          const hex = hexAt(e.clientX, e.clientY);
+          finish(hex ? { hex } : { cancelled: 'esc' });
+        });
+      });
     }
 
     const fontAvailability = new Map<string, boolean>();
@@ -1839,6 +1978,7 @@ export default defineContentScript({
     }
 
     function deactivate() {
+      cancelAveragePick?.('esc');
       if (activeTool === null) return;
       closePalette(false);
       activeTool = null;

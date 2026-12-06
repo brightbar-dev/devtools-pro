@@ -47,6 +47,19 @@
     </section>
 
     <section class="dtp-section">
+      <h2>Eyedropper</h2>
+      <div class="dtp-field">
+        <label for="eyedropper-sample">Sample size</label>
+        <select id="eyedropper-sample">
+          <option value="1">1 px (exact pixel)</option>
+          <option value="3">3×3 average</option>
+          <option value="5">5×5 average</option>
+        </select>
+        <p class="dtp-hint">Used by the Color Picker's eyedropper (E) and the gradient generator's pick. 1 px uses the browser's own eyedropper, which can pick any pixel on screen, even outside the window. The averages smooth out noise, dithering and anti-aliased edges, and read the visible page only: the page must stay still while you pick, so scrolling or resizing cancels it.</p>
+      </div>
+    </section>
+
+    <section class="dtp-section">
       <h2>About</h2>
       <p>Brightbar DevTools</p>
       <p>Every tool is free, with no limits.</p>
