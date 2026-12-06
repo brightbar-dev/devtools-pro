@@ -73,8 +73,10 @@ if (!browser) throw new Error('Could not reach the browser');
 const bcdp = await browser.newBrowserCDPSession();
 let extId;
 for (let i = 0; i < 80 && !extId; i++) {
-  const worker = (await bcdp.send('Target.getTargets')).targetInfos.find(t => t.type === 'service_worker' && t.url.startsWith('chrome-extension://'));
-  extId = worker && new URL(worker.url).host;
+  // Newer Chrome builds carry component extensions with service workers of their own, so the id is
+  // read from the welcome tab this extension opens on install, not from the first worker found.
+  const welcome = (await bcdp.send('Target.getTargets')).targetInfos.find(t => t.type === 'page' && /^chrome-extension:\/\/[a-p]{32}\/welcome\.html/.test(t.url));
+  extId = welcome && new URL(welcome.url).host;
   if (!extId) await sleep(250);
 }
 if (!extId) throw new Error('The extension did not load');
