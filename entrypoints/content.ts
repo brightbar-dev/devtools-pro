@@ -1027,10 +1027,13 @@ export default defineContentScript({
 
     function onKeyDown(e: KeyboardEvent) {
       if (cancelAveragePick) {
-        // The averaging eyedropper owns the keyboard: Esc cancels the pick, not the tool.
-        e.preventDefault();
-        e.stopPropagation();
-        if (e.key === 'Escape') cancelAveragePick('esc');
+        // While the averaging eyedropper runs, Esc cancels the pick (not the tool); every other
+        // key is left alone, and none of them is a tool shortcut.
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          cancelAveragePick('esc');
+        }
         return;
       }
       if (paletteOpen) {
@@ -1090,7 +1093,9 @@ export default defineContentScript({
 
     async function runAction(id: string) {
       if (!renderHere || !activeTool) return;
-      if (id === 'eyedropper') await pickPixel();
+      if (id === 'eyedropper') {
+        if (!cancelAveragePick) await pickPixel(); // a second E while one pick runs does nothing
+      }
       else if (id === 'palette') showPalette();
       else if (id === 'gradient') await showGradient();
       else if (id === 'copy-css') await copyStyles('css');
@@ -1594,8 +1599,9 @@ export default defineContentScript({
       try {
         const hex = await chooseColor();
         return hex ? { hex, recent: await rememberColor(hex) } : null;
-      } catch {
-        return null; // unavailable here
+      } catch (err) {
+        flashHint(err instanceof PickUnavailable ? err.message : `Eyedropper unavailable: ${(err as Error).message}`);
+        return null;
       } finally {
         draw();
       }
@@ -1632,6 +1638,7 @@ export default defineContentScript({
      * from a capture of this tab. Null when cancelled; throws PickUnavailable when it cannot run.
      */
     async function chooseColor(): Promise<string | null> {
+      if (cancelAveragePick) return null; // an averaging pick is already running
       const size = await storedSampleSize();
       if (size > 1) {
         const picked = await pickAveraged(size);
@@ -1677,38 +1684,65 @@ export default defineContentScript({
 
     type AveragePick = { hex: string } | { cancelled: 'esc' | 'moved' };
 
-    /** Cancels the averaging picker in progress, if any; set only while it runs. */
+    /** Cancels the averaging picker, from the moment it starts (capture included) until it ends. */
     let cancelAveragePick: ((why: 'esc' | 'moved') => void) | null = null;
 
     /**
      * Capture the visible tab (our own UI hidden), then let the user point at a pixel on a
-     * crosshair layer. A live swatch and hex follow the pointer, a click picks, Esc or any scroll
-     * or resize cancels (the capture would no longer line up with the page). Works on the visible
-     * page only: the native picker, at 1 px, is the one that reaches outside the window.
+     * crosshair layer. A live swatch and hex follow the pointer, a click picks, Esc cancels, and
+     * so does any scroll or resize from the moment the pick starts (the capture would no longer
+     * line up with the page). Works on the visible page only: the native picker, at 1 px, is the
+     * one that reaches outside the window. One pick at a time.
      */
     async function pickAveraged(size: SampleSize): Promise<AveragePick> {
       if (!ui) throw new PickUnavailable('The inspector is not showing');
-      if (cancelAveragePick) cancelAveragePick('esc');
+      if (cancelAveragePick) return { cancelled: 'esc' }; // already picking
       const { host, root } = ui;
+      let cancelled: 'esc' | 'moved' | null = null;
+      let finish: (result: AveragePick) => void = result => {
+        cancelled ??= 'cancelled' in result ? result.cancelled : null;
+      };
+      const onMoved = () => cancelAveragePick?.('moved');
+      cancelAveragePick = why => finish({ cancelled: why });
+      window.addEventListener('scroll', onMoved, { capture: true, passive: true });
+      window.addEventListener('resize', onMoved, { passive: true });
+      const stop = () => {
+        cancelAveragePick = null;
+        window.removeEventListener('scroll', onMoved, true);
+        window.removeEventListener('resize', onMoved);
+      };
+
       let pixels: ImageData;
       host.style.setProperty('visibility', 'hidden', 'important');
       try {
-        const bitmap = await captureViewport();
+        let bitmap: ImageBitmap;
+        try {
+          bitmap = await captureViewport();
+        } catch (err) {
+          throw new PickUnavailable(`Could not capture the page: ${(err as Error).message}`);
+        }
         try {
           const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
           const context = canvas.getContext('2d', { willReadFrequently: true });
           if (!context) throw new Error('no canvas');
           context.drawImage(bitmap, 0, 0);
           pixels = context.getImageData(0, 0, bitmap.width, bitmap.height);
+        } catch (err) {
+          throw new PickUnavailable(`Could not read the capture: ${(err as Error).message}`);
         } finally {
           bitmap.close();
         }
       } catch (err) {
-        throw new PickUnavailable(`Could not capture the page: ${(err as Error).message}`);
+        stop();
+        throw err;
       } finally {
         host.style.removeProperty('visibility');
       }
-      if (!host.isConnected) return { cancelled: 'esc' }; // the tool was closed during the capture
+      // Esc, a scroll or a resize during the capture, or the tool closing, ends the pick here.
+      if (cancelled || !host.isConnected) {
+        stop();
+        return { cancelled: cancelled ?? 'esc' };
+      }
 
       const layer = document.createElement('div');
       layer.className = 'pick-layer';
@@ -1729,32 +1763,28 @@ export default defineContentScript({
         return rgb ? rgbToHex(rgb) : null;
       };
 
+      /** Show the swatch and hex for the pixel under (x, y), beside the pointer. */
+      const track = (x: number, y: number) => {
+        const hex = hexAt(x, y);
+        if (!hex) return;
+        swatch.style.setProperty('background', hex); // CSSOM: a page CSP can block style attributes
+        label.textContent = `${hex} · ${sampleLabel(size)}`;
+        loupe.hidden = false;
+        const width = loupe.offsetWidth || 160;
+        const left = x + 18 + width > window.innerWidth ? x - 18 - width : x + 18;
+        const top = y + 18 + 28 > window.innerHeight ? y - 18 - 28 : y + 18;
+        loupe.style.setProperty('left', `${Math.max(0, left)}px`);
+        loupe.style.setProperty('top', `${Math.max(0, top)}px`);
+      };
+
       return new Promise<AveragePick>(resolve => {
-        const finish = (result: AveragePick) => {
-          cancelAveragePick = null;
-          window.removeEventListener('scroll', onMoved, true);
-          window.removeEventListener('resize', onMoved);
+        finish = result => {
+          stop();
           layer.remove();
           loupe.remove();
           resolve(result);
         };
-        const onMoved = () => finish({ cancelled: 'moved' });
-        cancelAveragePick = why => finish({ cancelled: why });
-        window.addEventListener('scroll', onMoved, { capture: true, passive: true });
-        window.addEventListener('resize', onMoved, { passive: true });
-
-        layer.addEventListener('mousemove', e => {
-          const hex = hexAt(e.clientX, e.clientY);
-          if (!hex) return;
-          swatch.style.setProperty('background', hex); // CSSOM: a page CSP can block style attributes
-          label.textContent = `${hex} · ${sampleLabel(size)}`;
-          loupe.hidden = false;
-          const width = loupe.offsetWidth || 160;
-          const left = e.clientX + 18 + width > window.innerWidth ? e.clientX - 18 - width : e.clientX + 18;
-          const top = e.clientY + 18 + 28 > window.innerHeight ? e.clientY - 18 - 28 : e.clientY + 18;
-          loupe.style.setProperty('left', `${Math.max(0, left)}px`);
-          loupe.style.setProperty('top', `${Math.max(0, top)}px`);
-        });
+        layer.addEventListener('mousemove', e => track(e.clientX, e.clientY));
         layer.addEventListener('mousedown', e => e.preventDefault());
         layer.addEventListener('wheel', e => e.preventDefault(), { passive: false });
         layer.addEventListener('click', e => {
@@ -1763,6 +1793,7 @@ export default defineContentScript({
           const hex = hexAt(e.clientX, e.clientY);
           finish(hex ? { hex } : { cancelled: 'esc' });
         });
+        if (pointer) track(pointer.x, pointer.y); // show the swatch before the mouse moves
       });
     }
 

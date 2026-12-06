@@ -29,6 +29,7 @@ Built with [WXT](https://wxt.dev/) — builds for Chrome (MV3) and Firefox (MV2)
 - **utils/restrictions.ts** — Whether the browser allows extensions on a page, from its URL or the injection error.
 - **utils/review-nudge.ts** — The one-time store review request (`@brightbar-dev/review-nudge`, private on GitHub Packages; `.npmrc` + `NODE_AUTH_TOKEN` in CI, a proxy-injected credential in cloud sessions — see Installing). `recordToolUse()` runs where a tool succeeds (hover tool started, page panel rendered, screenshot saved); the popup mounts the request above its footer only when no hover tool is running. The package owns the thresholds and the once-only rule. Never in the Firefox build.
 - **utils/colors.ts** — Color parsing (hex, rgb, hsl, named, and the `oklch`/`oklab`/`lab`/`lch`/`color()` forms Chrome returns for modern CSS), compositing, hex/rgb/hsl/oklch output, WCAG contrast ratio and rating.
+- **utils/sampling.ts** — Eyedropper sample size (1, 3 or 5; the Settings value and its validation), the window around a pixel, the mean colour of RGBA bytes, CSS-pixel → capture-pixel mapping.
 - **utils/palette.ts** — Page palette: computed colours grouped by role (backgrounds, text, borders, SVG), counted, as CSS custom properties; recent-picks list.
 - **utils/color-panels.ts** — Panel models for the eyedropper result and the page palette.
 - **utils/contrast.ts** — Page-wide text contrast: effective background behind text (translucent layers composited, images and gradients flagged for a manual check), WCAG large-text rules, AA/AAA audit.

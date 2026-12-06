@@ -187,6 +187,40 @@ try {
   check('a scroll picked nothing', JSON.stringify(await recent()) === before);
   await page.evaluate(() => window.scrollTo(0, 0));
 
+  // Esc, a scroll, or a second E while the capture is still pending (it takes about a second).
+  await setSample(3);
+  await page.mouse.move(10, 400);
+  await page.keyboard.press('e');
+  await sleep(50);
+  await page.keyboard.press('Escape');
+  await sleep(1800);
+  check('Esc during the capture cancels the pick, not the tool', !(await layerUp()) && (await alive()));
+  check('Esc during the capture picked nothing', JSON.stringify(await recent()) === before);
+
+  await page.keyboard.press('e');
+  await sleep(50);
+  await page.evaluate(() => window.scrollTo(0, 60));
+  await sleep(1800);
+  check('a scroll during the capture cancels the pick', !(await layerUp()));
+  check('a scroll during the capture picked nothing', JSON.stringify(await recent()) === before);
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await sleep(200);
+
+  await page.keyboard.press('e');
+  await sleep(50);
+  await page.keyboard.press('e');
+  await sleep(1800);
+  check('E twice runs one pick: the layer is up', await layerUp());
+  await page.keyboard.press('Escape');
+  await sleep(300);
+  check('E twice runs one pick: one Esc clears it', !(await layerUp()) && (await alive()));
+
+  // The swatch shows before the mouse moves again, and keys other than Esc are left to the page.
+  await startPick();
+  check('keys other than Esc do not end the pick', await (async () => { await page.keyboard.press('x'); await sleep(200); return layerUp(); })());
+  await page.keyboard.press('Escape');
+  await sleep(300);
+
   // 1 px, and anything that is not an offered size, stay on the native picker: no layer.
   for (const value of [1, undefined, 2, 'big', 9]) {
     await inWorker(value === undefined ? "chrome.storage.local.remove('eyedropperSample')" : `chrome.storage.local.set({ eyedropperSample: ${JSON.stringify(value)} })`);
