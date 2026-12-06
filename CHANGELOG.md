@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.8.0](https://github.com/brightbar-dev/devtools-pro/compare/devtools-pro-v0.7.0...devtools-pro-v0.8.0) (2026-12-06)
+
+
+### Features
+
+* **color-picker:** eyedropper sample size, 1 px or a 3×3 or 5×5 average ([#58](https://github.com/brightbar-dev/devtools-pro/issues/58)) ([1d132e5](https://github.com/brightbar-dev/devtools-pro/commit/1d132e5856930090bacff7a5c87cf7b3dc400205))
+* **store:** keyword-bearing store title ([#57](https://github.com/brightbar-dev/devtools-pro/issues/57)) ([11a9add](https://github.com/brightbar-dev/devtools-pro/commit/11a9add71cb83919ea7518ddb76a0f2983e675ca))
+
 ## [0.7.0](https://github.com/brightbar-dev/devtools-pro/compare/devtools-pro-v0.6.2...devtools-pro-v0.7.0) (2026-10-07)
 
 
